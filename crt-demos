@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""crt-demos: plays recordings of your games on the screen, in random order and without sound.
+crt-demos                   play now (Start on the controller opens the game that is showing; any other button, key or the mouse ends it)
+crt-demos watch 120         play them whenever nobody touched mouse or keyboard for so many seconds
+crt-demos record [name]     play a game and record the session
+crt-demos auto 180 a, b     record the first 180 seconds of these games by themselves: their intros and demos, silent
+crt-demos list              what would be played, and which game Start opens
+Settings, as environment variables: CRT_DEMOS_DIR (where the recordings are), CRT_DEMOS_SOUND=1 (play with sound),
+CRT_DEMOS_START (number of the Start button), CRT_DEMOS_SIZE (854x480), CRT_DEMOS_SCREEN (HDMI-A-1)"""
+import glob, json, os, random, select, signal, socket, struct, subprocess, sys, tempfile, time
+H = os.path.expanduser('~'); DIR = os.path.expanduser(os.environ.get('CRT_DEMOS_DIR') or '~/Videos/crt-demos'); RUN = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'; SOCK = RUN + '/crt-demos.sock'
+CORES = [H + '/.config/retroarch/cores/', '/usr/lib/libretro/', '/usr/lib/x86_64-linux-gnu/libretro/']
+DEFAULT = {'Sony - PlayStation': 'swanstation', 'Nintendo - Super Nintendo Entertainment System': 'snes9x', 'Nintendo - Nintendo 64': 'mupen64plus_next', 'Sega - Dreamcast': 'flycast', 'FBNeo - Arcade Games': 'fbneo', 'Sony - PlayStation Portable': 'ppsspp', 'Nintendo - Nintendo DS': 'melonds'}
+def start_button():   # as RetroArch knows this controller
+    for j in sorted(glob.glob('/sys/class/input/js*/device/name')):
+        n = open(j).read().strip()
+        if 'ccelero' in n: continue
+        try: return next(int(l.split('"')[1]) for l in open(f'/usr/share/libretro/autoconfig/udev/{n}.cfg') if l.startswith('input_start_btn'))
+        except Exception: pass
+    return 9
+START = int(os.environ.get('CRT_DEMOS_START') or start_button())
+def clips(): return [f for f in glob.glob(DIR + '/*.mkv') + glob.glob(DIR + '/*.mp4') if os.path.getsize(f) > 500000 and time.time() - os.path.getmtime(f) > 5]
+def core_of(item, system):   # the core chosen in the playlist, else a usual one for this system
+    names = [item.get('core_path', '')] + [c + DEFAULT[system] + '_libretro.so' for c in CORES if system in DEFAULT]
+    return next((c for c in names if os.path.isfile(c)), None)
+def games():   # everything in RetroArch's playlists: name, file, core
+    out = {}
+    for p in sorted(glob.glob(H + '/.config/retroarch/playlists/*.lpl')):
+        try: items = json.load(open(p)).get('items', [])
+        except Exception: continue
+        for i in items:
+            c = core_of(i, os.path.basename(p)[:-4])
+            if c and i.get('label'): out.setdefault(i['label'].replace('/', '_'), (i['path'], c))
+    return out
+def game(clip):   # the playlist entry whose name or file name the recording begins with
+    name = os.path.basename(clip).lower(); best = (0, None, None)
+    for label, (rom, core) in games().items():
+        for n in (label, os.path.splitext(os.path.basename(rom.split('#')[0]))[0]):
+            if name.startswith(n.lower()) and len(n) > best[0]: best = (len(n), rom, core)
+    return best[1:]
+def running(*names): return subprocess.run(['pgrep', '-x', '|'.join(names)], stdout=subprocess.DEVNULL).returncode == 0
+def pad():   # the first real controller
+    for j in sorted(glob.glob('/dev/input/js*')):
+        n = open(f'/sys/class/input/{os.path.basename(j)}/device/name').read()
+        if 'ccelero' in n: continue
+        try: return os.open(j, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError: pass
+def current():
+    try:
+        s = socket.socket(socket.AF_UNIX); s.settimeout(1); s.connect(SOCK); s.sendall(b'{"command":["get_property","path"]}\n'); return json.loads(s.recv(4096).split(b'\n')[0]).get('data')
+    except Exception: return None
+def play():
+    L = clips()
+    if not L or running('retroarch'): return
+    random.shuffle(L); keys = RUN + '/crt-demos.conf'; open(keys, 'w').write('ANY_UNICODE quit\nESC quit\nENTER quit\nSPACE quit\nTAB quit\nBS quit\nLEFT quit\nUP quit\nDOWN quit\nPGUP quit\nPGDWN quit\nHOME quit\nEND quit\nDEL quit\nF1 quit\nF2 quit\nF3 quit\nF4 quit\nF5 quit\nMBTN_LEFT quit\nMBTN_RIGHT quit\nWHEEL_UP quit\nWHEEL_DOWN quit\nRIGHT playlist-next\n')
+    lua = RUN + '/crt-demos.lua'; open(lua, 'w').write('local x,y,t; mp.observe_property("mouse-pos","native",function(_,p) if not p or not p.hover then return end local n=mp.get_time() if not t then t=n end if n-t<1.5 or not x then x,y=p.x,p.y return end if math.abs(p.x-x)+math.abs(p.y-y)>12 then mp.command("quit") end end)')
+    m = subprocess.Popen(['mpv', '--no-config', '--fs', '--ontop', '--osc=no', '--osd-level=0', '--really-quiet', '--profile=fast', '--keepaspect=no', '--scale=oversample', '--loop-playlist=inf', '--cursor-autohide=always', '--input-default-bindings=no', '--input-conf=' + keys, '--script=' + lua, '--input-ipc-server=' + SOCK, '--mute=' + ('no' if os.environ.get('CRT_DEMOS_SOUND') else 'yes')] + L)
+    f = pad(); start = None; t0 = time.time()
+    while m.poll() is None:
+        if f is None: time.sleep(.3); continue
+        if not select.select([f], [], [], .3)[0]: continue
+        try: d = os.read(f, 8 * 64)
+        except OSError: f = None; continue
+        for k in range(0, len(d) - 7, 8):
+            _, v, kind, n = struct.unpack('IhBB', d[k:k + 8])   # kind 1 button, 2 stick, 0x80 the state at the start
+            if kind == 1 and v and time.time() - t0 > .5: start = current() if n == START else None; m.terminate(); break
+            if kind == 2 and abs(v) > 24000 and time.time() - t0 > .5: m.terminate(); break
+    if f is not None: os.close(f)
+    if start:
+        rom, core = game(start)
+        if rom: subprocess.Popen(['retroarch', '-L', core, rom], start_new_session=True)
+def screen():   # the name of the screen to record
+    if os.environ.get('CRT_DEMOS_SCREEN'): return os.environ['CRT_DEMOS_SCREEN']
+    o = subprocess.run(['gpu-screen-recorder', '--list-capture-options'], capture_output=True, text=True).stdout
+    return next((l.split('|')[0] for l in o.split('\n') if l.startswith(('HDMI', 'DP', 'VGA', 'eDP', 'LVDS', 'DVI'))), 'screen')
+def capture(out, args, sound=True):   # runs a game and records the screen until the game ends
+    with open(RUN + '/crt-demos-retroarch.log', 'w') as log: r = subprocess.Popen(['retroarch'] + args, stdout=log, stderr=log)
+    time.sleep(4)
+    if r.poll() is not None: print('The game did not start, see', log.name); return False
+    g = subprocess.Popen(['gpu-screen-recorder', '-w', screen(), '-s', os.environ.get('CRT_DEMOS_SIZE', '854x480'), '-f', '60', '-fm', 'cfr', '-k', 'h264', '-encoder', 'cpu'] + (['-a', 'default_output'] if sound else []) + ['-cursor', 'no', '-q', 'high', '-o', out], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try: r.wait()
+    finally: g.send_signal(signal.SIGINT); g.wait()
+    return os.path.exists(out) and os.path.getsize(out) > 0
+def record(word):
+    all_ = games(); pick = [l for l in sorted(all_) if word.lower() in l.lower()]
+    if not pick: print('No game in the playlists matches', word); return
+    if len(pick) > 1:
+        for n, l in enumerate(pick, 1): print(f'{n:3}  {l}')
+        a = input('Number: ').strip()
+        if not a.isdigit() or not 0 < int(a) <= len(pick): return
+        pick = [pick[int(a) - 1]]
+    label = pick[0]; rom, core = all_[label]; os.makedirs(DIR, exist_ok=True); out = f"{DIR}/{label} - {time.strftime('%Y-%m-%d %H.%M.%S')}.mkv"
+    print('Recording', label, '- it stops when you close RetroArch'); print('Saved ' + out if capture(out, ['-L', core, rom]) else 'Nothing was saved')
+def auto(seconds, words):   # nobody plays: the games show their own intro and demo; your saves and settings are not touched
+    all_ = games(); os.makedirs(DIR, exist_ok=True)
+    for w in words:
+        pick = sorted((l for l in all_ if w.lower() in l.lower()), key=len)
+        if not pick: print(w + ': not in the playlists'); continue
+        label = pick[0]; rom, core = all_[label]; out = f'{DIR}/{label} - intro.mkv'
+        if os.path.exists(out): print(label + ': already there'); continue
+        if running('retroarch'): print('RetroArch is in use, stopping'); return
+        with tempfile.TemporaryDirectory(prefix='crt-demos-') as t:
+            q = {'audio_mute_enable': 'true', 'cheevos_enable': 'false', 'config_save_on_exit': 'false', 'savefile_directory': t + '/saves', 'savestate_directory': t + '/states', 'savestate_auto_load': 'false', 'savestate_auto_save': 'false', 'history_list_enable': 'false', 'pause_nonactive': 'false'}
+            for d in ('saves', 'states'): os.mkdir(f'{t}/{d}')
+            open(t + '/quiet.cfg', 'w').write(''.join(f'{k} = "{v}"\n' for k, v in q.items())); new = DIR + '/.recording.mkv'
+            ok = capture(new, ['-L', core, '--appendconfig', t + '/quiet.cfg', f'--max-frames={int(seconds * 60)}', rom], sound=False)
+        n = os.path.getsize(new) if os.path.exists(new) else 0
+        if ok and n > seconds * 14000: os.rename(new, out); print(f'{label}: {n // 1000000} MB', flush=True)   # less than that is a black or still screen
+        else:
+            print(label + ': nothing useful', flush=True)
+            if n: os.remove(new)
+class Idle:   # asks the desktop itself (ext-idle-notify) whether nobody touched mouse or keyboard; works with Omarchy's "stay awake" too
+    def __init__(self, seconds):
+        self.s = socket.socket(socket.AF_UNIX); self.s.connect(f"{RUN}/{os.environ.get('WAYLAND_DISPLAY', 'wayland-1')}"); self.b = b''; self.idle = False; g = {}
+        self.send(1, 1, struct.pack('=I', 2)); self.send(1, 0, struct.pack('=I', 3)); done = False
+        while not done:
+            for o, c, d in self.read(5):
+                if o == 2 and c == 0: n, z = struct.unpack_from('=II', d); g.setdefault(d[8:8 + z - 1].decode(), n)
+                done |= o == 3
+        for i, (name, new) in enumerate((('wl_seat', 4), ('ext_idle_notifier_v1', 5))): t = name.encode() + b'\0'; self.send(2, 0, struct.pack('=II', g[name], len(t)) + t + b'\0' * (-len(t) % 4) + struct.pack('=II', 1, new))
+        self.send(5, 1, struct.pack('=III', 6, int(seconds * 1000), 4))
+    def send(self, o, c, d): self.s.sendall(struct.pack('=IHH', o, c, 8 + len(d)) + d)
+    def read(self, wait):
+        if select.select([self.s], [], [], wait)[0]:
+            r = self.s.recv(65536)
+            if not r: raise OSError('desktop gone')
+            self.b += r
+        out = []
+        while len(self.b) >= 8:
+            o, c, z = struct.unpack_from('=IHH', self.b)
+            if len(self.b) < z: break
+            out.append((o, c, self.b[8:z])); self.b = self.b[z:]
+        return out
+    def now(self, wait):
+        for o, c, d in self.read(wait):
+            if o == 1 and c == 0: raise OSError('desktop refused: ' + repr(d))
+            if o == 6: self.idle = c == 0
+        return self.idle
+def watch(seconds):
+    saver = '^/usr/lib/omarchy-screensaver/omarchy-screensaver'; idle = Idle(seconds); print('waiting,', seconds, 'seconds', flush=True)
+    while True:
+        go = idle.now(2)
+        if running('retroarch'):   # a controller does not count as input for the desktop: wait again after a game
+            while running('retroarch'): time.sleep(2)
+            idle = Idle(seconds); continue
+        if not go and subprocess.run(['pgrep', '-f', saver], stdout=subprocess.DEVNULL).returncode == 0: subprocess.run(['pkill', '-f', saver]); go = True
+        if go and clips(): play(); time.sleep(1); idle = Idle(seconds)
+a = sys.argv[1] if len(sys.argv) > 1 else ''
+if a == 'watch': watch(float(sys.argv[2]) if len(sys.argv) > 2 else 120)
+elif a == 'record': record(' '.join(sys.argv[2:]))
+elif a == 'auto' and len(sys.argv) > 3 and sys.argv[2].isdigit(): auto(int(sys.argv[2]), [w.strip() for w in ' '.join(sys.argv[3:]).split(',') if w.strip()])
+elif a == 'list': [print(os.path.basename(c), '->', *(os.path.basename(x or 'no game found') for x in game(c))) for c in sorted(clips())]
+elif a: print(__doc__)
+else: play()
