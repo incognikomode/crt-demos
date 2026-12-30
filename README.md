@@ -4,6 +4,10 @@ Makes a retro gaming corner play by itself, like a shop window in the nineties. 
 
 Made for a laptop on an old CRT TV, but it works on any screen.
 
+![Nine games showing their own demos](screenshots/wall.jpg)
+
+*Stills from recordings the script made by itself; the CRT look was added for this picture. The games belong to their owners.*
+
 - **`crt-demos`** plays your recordings now, full screen and silent. Any button, key or mouse movement ends it.
 - **`crt-demos watch 120`** plays them after two minutes without mouse or keyboard, and waits while you are in a game.
 - **`crt-demos record tekken`** starts a game from your playlists and records you until you close it.
@@ -47,7 +51,7 @@ You can add your own `.mkv` or `.mp4` files too. Start their names with the name
 - On [Omarchy](https://omarchy.org) the demos take the place of its own screensaver.
 - Recording uses the processor, so that it works on old computers. RetroArch's own recorder crashed or stopped with some PlayStation games here, which is why the screen is recorded instead.
 - Tested on one computer: an HP EliteBook 8460p with Omarchy (Hyprland). Opening a game with the controller's Start button has not been tested by hand yet.
-- No games and no recordings are in here. Recordings show other people's games, so think before you share yours.
+- No games and no recordings are in here, only the stills above. Recordings show other people's games, so think before you share yours.
 
 ## Licence
 
